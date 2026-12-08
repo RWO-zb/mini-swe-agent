@@ -4,22 +4,25 @@ from pathlib import Path
 from typing import Literal
 
 import litellm
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
-from minisweagent.exceptions import Submitted
+from minisweagent.exceptions import FormatError, Submitted
 from minisweagent.models.litellm_model import LitellmModel, LitellmModelConfig
 
 
 class EvidenceRef(BaseModel):
     trajectory_id: str
-    source: Literal["initial_input", "command", "output", "submission"]
+    source: Literal["initial_input", "command", "output", "submission", "evaluation", "evaluation_output"]
     action_id: int | None
     note: str
+    start_line: int | None = None
+    end_line: int | None = None
 
 
 class Comparison(BaseModel):
     id: str
     stage: str
+    topic: str
     success_behavior: str
     failure_behavior: str
     interpretation: str
@@ -30,16 +33,10 @@ class Comparison(BaseModel):
 class Lesson(BaseModel):
     id: str
     title: str
-    applicability: str
-    trigger: str
-    recommended_steps: list[str]
-    avoid: list[str]
+    finding: str
     rationale: str
     comparison_ids: list[str]
-    evidence_refs: list[EvidenceRef]
     boundaries: list[str]
-    confidence: Literal["low", "medium", "high"]
-    uncertainties: list[str]
 
 
 class Analysis(BaseModel):
@@ -47,7 +44,10 @@ class Analysis(BaseModel):
     comparisons: list[Comparison] = Field(
         description="Complete evidence-backed comparisons with no count limit, independent of lesson selection."
     )
-    lessons: list[Lesson] = Field(description="Selected case lessons from the completed comparisons; may be empty.")
+    lessons: list[Lesson] = Field(
+        description="Evidence-backed comparative findings suitable for later skill synthesis. "
+        "May be empty; do not fill the limit."
+    )
     limitations: list[str]
 
 
@@ -61,6 +61,12 @@ class ReadActionOutput(BaseModel):
     action_id: int
 
 
+class ReadEvaluationOutput(BaseModel):
+    trajectory_id: str
+    start_line: int = Field(default=1, ge=1)
+    end_line: int | None = Field(default=None, ge=1)
+
+
 def get_tools(max_lessons: int = 3) -> list[dict]:
     tools = [
         {
@@ -70,6 +76,11 @@ def get_tools(max_lessons: int = 3) -> list[dict]:
         for name, description, schema in [
             ("read_steps", "Re-read complete original steps by action ID, without their outputs.", ReadSteps),
             ("read_action_output", "Read the complete stored output of one historical action.", ReadActionOutput),
+            (
+                "read_evaluation_output",
+                "Read compact post-submission test output, optionally by line range.",
+                ReadEvaluationOutput,
+            ),
             ("submit_analysis", "Submit the final structured analysis and finish. Call this tool alone.", Analysis),
         ]
     ]
@@ -96,18 +107,33 @@ class AnalysisModel(LitellmModel):
         )
 
     def _parse_actions(self, response) -> list[dict]:
-        return [
-            {
-                "name": call.function.name,
-                "arguments": json.loads(call.function.arguments),
-                "tool_call_id": call.id,
-            }
-            for call in response.choices[0].message.tool_calls or []
-        ]
+        try:
+            return [
+                {
+                    "name": call.function.name,
+                    "arguments": json.loads(call.function.arguments),
+                    "tool_call_id": call.id,
+                }
+                for call in response.choices[0].message.tool_calls or []
+            ]
+        except json.JSONDecodeError as exc:
+            raise FormatError(
+                {
+                    "role": "user",
+                    "content": f"Invalid JSON in tool call arguments: {exc}. Retry with valid JSON arguments.",
+                    "extra": {"interrupt_type": "FormatError"},
+                }
+            ) from exc
 
 
 class AnalysisEnvironment:
-    def __init__(self, db: Path, max_lessons: int = 3, *, trajectories: list[dict] | None = None):
+    def __init__(
+        self,
+        db: Path,
+        max_lessons: int = 3,
+        *,
+        trajectories: list[dict] | None = None,
+    ):
         self.db = db.resolve()
         self.max_lessons = max_lessons
         self.steps: dict[str, dict[int, dict]] = {}
@@ -122,6 +148,40 @@ class AnalysisEnvironment:
                 self.steps[trajectory_id][step["id"]] = step
 
     def execute(self, action: dict, cwd: str = "") -> dict:
+        if action["name"] == "read_evaluation_output":
+            args = ReadEvaluationOutput.model_validate(action["arguments"])
+            if args.end_line is not None and args.end_line < args.start_line:
+                return {
+                    "output": json.dumps(
+                        {
+                            "error": "end_line must be at least start_line. Correct the line range and retry read_evaluation_output.",
+                            **args.model_dump(),
+                        }
+                    ),
+                    "returncode": 1,
+                    "exception_info": "ValueError",
+                }
+            connection = sqlite3.connect(f"{self.db.as_uri()}?mode=ro", uri=True)
+            try:
+                row = connection.execute(
+                    "SELECT output_text FROM evaluation_outputs WHERE trajectory_id = ?", (args.trajectory_id,)
+                ).fetchone()
+            finally:
+                connection.close()
+            lines = row[0].splitlines() if row is not None else []
+            end = min(args.end_line or len(lines), len(lines))
+            return {
+                "output": json.dumps(
+                    {
+                        "trajectory_id": args.trajectory_id,
+                        "found": row is not None,
+                        "line_count": len(lines),
+                        "lines": [{"line": i + 1, "text": lines[i]} for i in range(args.start_line - 1, end)],
+                    }
+                ),
+                "returncode": 0,
+                "exception_info": "",
+            }
         if action["name"] == "read_steps":
             args = ReadSteps.model_validate(action["arguments"])
             steps = self.steps.get(args.trajectory_id, {})
@@ -143,10 +203,23 @@ class AnalysisEnvironment:
                 "exception_info": "",
             }
         if action["name"] == "submit_analysis":
-            analysis = Analysis.model_validate(action["arguments"])
+            try:
+                analysis = Analysis.model_validate(action["arguments"])
+            except ValidationError as error:
+                return {
+                    "output": json.dumps(
+                        {
+                            "accepted": False,
+                            "error": "Invalid analysis structure. Correct the listed fields and call submit_analysis again. Array fields, including boundaries, must be lists, even for one item.",
+                            "details": error.errors(include_input=False, include_url=False),
+                        }
+                    ),
+                    "returncode": 1,
+                    "exception_info": "ValidationError",
+                }
             if len(analysis.lessons) > self.max_lessons:
                 raise ValueError(f"Expected at most {self.max_lessons} lessons, got {len(analysis.lessons)}")
-            submission = analysis.model_dump_json()
+            submission = analysis.model_dump_json(exclude_defaults=True)
             raise Submitted(
                 {
                     "role": "exit",
