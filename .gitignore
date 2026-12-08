@@ -1,5 +1,4 @@
 .cursor/rules/_*
-uv.lock
 patch.txt
 exit_statuses*.yaml
 preds.json
@@ -8,6 +7,10 @@ preds.json
 traj.json
 .claude/**
 .vscode/**
+.DS_Store
+
+# Local Chinese prompt reading copies
+/docs/usage/skill_*prompt.zh.md
 
 # Created by https://www.toptal.com/developers/gitignore/api/python
 # Edit at https://www.toptal.com/developers/gitignore?templates=python

@@ -1,0 +1,8 @@
+model:
+  model_name: deepseek/deepseek-flash
+  observation_template: '{{ output.output }}'
+review_model: {}
+language: English
+step_limit: 16
+cost_limit: 3.0
+max_input_chars: 120000
