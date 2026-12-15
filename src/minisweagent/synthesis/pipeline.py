@@ -78,6 +78,7 @@ def generate(
     review_config = config | {"model": config["model"] | (config.get("review_model") or {})}
     record = {
         "task_id": report.pair.task_id,
+        "mode": report.mode,
         "run_id": run_id,
         "source_namespace": f"{run_id}/{report.pair.task_id}",
         "settings_sha256": settings_sha256(config),

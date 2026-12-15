@@ -32,9 +32,10 @@ def select(
     task: str | None = typer.Option(None),
     config: Path | None = typer.Option(None, exists=True, dir_okay=False),
     model: str | None = typer.Option(None),
+    workers: int = typer.Option(1, "--workers", min=1, help="Number of tasks to select concurrently."),
 ) -> None:
     try:
-        select_batch(manifest, output_dir, settings(config, model, step_limit=16), task)
+        select_batch(manifest, output_dir, settings(config, model, step_limit=16), task, workers=workers)
     except RefinementFailed as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(1) from error

@@ -50,7 +50,7 @@ class SynthesisModel(LitellmModel):
         return [{"name": calls[0].function.name, "arguments": arguments, "tool_call_id": calls[0].id}]
 
 
-PROMPT_VERSION = "6.1"
+PROMPT_VERSION = "6.2"
 PROMPT = """You are a software engineering skill synthesis agent. Turn evidence-backed lessons and linked
 comparisons into skills guiding another agent's judgment and actions. Write natural-language fields
 in English.
@@ -64,6 +64,8 @@ The analysis report contains:
 - comparisons: approaches to shared problems, interpretations, evidence references, and uncertainties.
 - limitations: evidence limitations affecting the whole report.
 Read each lesson together with the comparisons identified by its comparison_ids.
+For both-failed reports preserve the behavior to avoid and its conditions. Include an alternative
+procedure only when supported by source evidence.
 Use repository, code, patch, and evaluation details to understand evidence internally;
 remove them from replay-facing text as specified below.
 For revisions, previous_candidate contains prior decisions and replay text, and review_feedback

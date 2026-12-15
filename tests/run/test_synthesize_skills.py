@@ -135,7 +135,7 @@ def test_single_task_outputs_and_correction(tmp_path):
         assert directory.parent == root
         assert generation["source_namespace"] == f"{generation['run_id']}/{task}"
         assert generation["status"] == "generated" and generation["decisions"] == decisions
-        assert generation["prompt_version"] == "6.1" and generation["review_model"] == "offline-review"
+        assert generation["prompt_version"] == "6.2" and generation["review_model"] == "offline-review"
         assert generation["review_prompt_version"] == "2.2"
         skills = [entry for entry in RESULT["skills"] if entry["lesson_id"] != "L2"]
         assert generation["skills"] == skills
@@ -321,3 +321,94 @@ def test_batch_preflight_and_cli_selection(tmp_path):
     assert CliRunner().invoke(app, args).exit_code == 1
     assert CliRunner().invoke(app, args + ["--input", str(source / "one.analysis.json")]).exit_code == 1
     assert CliRunner().invoke(app, args + ["--task", "missing"]).exit_code == 1
+
+
+def test_both_failed_generation(tmp_path):
+    body = report()
+    body.update(schema_version="2.1", mode="both-failed")
+    for comparison in body["comparisons"]:
+        comparison["failure_a_behavior"] = comparison.pop("success_behavior")
+        comparison["failure_b_behavior"] = comparison.pop("failure_behavior")
+    path = tmp_path / "analysis.json"
+    path.write_text(json.dumps(body))
+    output = generate(
+        path, tmp_path / "results", CONFIG, responses(("submit_result", [CANDIDATE]), ("submit_review", [APPROVED]))
+    )
+    trace = read_json(output, "trajectory.json")
+    payload = json.loads(trace["messages"][1]["content"])
+    assert payload["mode"] == "both-failed"
+    assert payload["comparisons"][0]["failure_a_behavior"] == "read"
+    assert read_json(output, "generation.json")["mode"] == "both-failed"
+    assert (output / "SKILL.md").is_file()
+
+
+@pytest.mark.parametrize(("workers", "expected_peak"), [(1, 1), (2, 2)])
+def test_generation_workers_keep_review_order_and_results(tmp_path, reset_global_stats, workers, expected_peak):
+    from threading import Barrier, Lock
+
+    barrier, lock = Barrier(2), Lock()
+    active = peak = generation_calls = 0
+    stages = {}
+
+    class ConcurrentModel(DeterministicToolcallModel):
+        def __init__(self, tools, **kwargs):
+            self.stage = tools[0]["function"]["name"]
+            arguments = CANDIDATE if self.stage == "submit_result" else APPROVED
+            super().__init__(
+                outputs=[
+                    make_toolcall_output(
+                        None,
+                        [],
+                        [
+                            {
+                                "name": self.stage,
+                                "arguments": arguments,
+                                "tool_call_id": "submit",
+                            }
+                        ],
+                    )
+                ],
+                **kwargs,
+            )
+
+        def query(self, messages, **kwargs):
+            nonlocal active, peak, generation_calls
+            payload = json.loads(messages[1]["content"])
+            task = payload["task_summary"] if self.stage == "submit_result" else payload["report"]["task_summary"]
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                stages.setdefault(task, []).append(self.stage)
+                if self.stage == "submit_result":
+                    generation_calls += 1
+                ordinal = generation_calls
+            try:
+                if workers == 2 and self.stage == "submit_result" and ordinal <= 2:
+                    barrier.wait(timeout=5)
+                if self.stage == "submit_review" and task == "alpha":
+                    raise RuntimeError("offline review failure")
+                return super().query(messages, **kwargs)
+            finally:
+                with lock:
+                    active -= 1
+
+    paths = [tmp_path / f"{task}.analysis.json" for task in ("alpha", "beta", "gamma")]
+    for path in paths:
+        path.write_text(json.dumps(report(path.name.split(".")[0])))
+    output = tmp_path / "parallel"
+    assert run_reports(paths, output, CONFIG, model_class=ConcurrentModel, workers=workers)
+    assert peak == expected_peak
+    summary = read_json(output, "summary.json")
+    assert summary["counts"] == {"completed": 2, "skipped": 0, "failed": 1}
+    assert [item["task_id"] for item in summary["tasks"]] == ["alpha", "beta", "gamma"]
+    assert stages == {task: ["submit_result", "submit_review"] for task in ("alpha", "beta", "gamma")}
+    assert read_json(output / "alpha", "generation.json")["status"] == "review_failed"
+    assert (output / "alpha/review-trajectory.json").exists() and not (output / "alpha/SKILL.md").exists()
+    saved = {task: (output / task / "SKILL.md").read_bytes() for task in ("beta", "gamma")}
+    for task in saved:
+        assert read_json(output / task, "generation.json")["task_id"] == task
+        assert read_json(output / task, "review-trajectory.json")["info"]["model_stats"]["api_calls"] == 1
+    assert run_reports(paths, output, CONFIG, model_class=ConcurrentModel, workers=workers, skip_completed=True)
+    assert read_json(output, "summary.json")["counts"] == {"completed": 0, "skipped": 2, "failed": 1}
+    assert generation_calls == 3
+    assert all((output / task / "SKILL.md").read_bytes() == body for task, body in saved.items())

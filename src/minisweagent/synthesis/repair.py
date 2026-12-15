@@ -13,6 +13,7 @@ from minisweagent.synthesis.selection import (
     SelectionEnvironment,
     evidence_tools,
     read_json,
+    trajectory_paths,
     write_json,
 )
 
@@ -229,11 +230,7 @@ def repair_task(manifest_path: Path, task_id: str, output: Path, config: dict, m
     root = manifest_path.parent
     pairs_path = root / manifest["pairs"]
     pair = next(item for item in read_json(pairs_path) if item["task_id"] == task_id)
-    paths = {
-        "original_failure": pairs_path.parent / pair["failure"],
-        "original_success": pairs_path.parent / pair["success"],
-        "replay": root / task.get("replay", str(Path(manifest["replay_index"]) / "codex" / f"{task_id}.json")),
-    }
+    paths = trajectory_paths(task, pair, manifest, root)
     databases = {role: root / manifest["replay_db" if role == "replay" else "original_db"] for role in paths}
     trajectories = {role: read_json(path) for role, path in paths.items()}
     skill_dir = (root / task["skill_dir"]).resolve()
@@ -270,7 +267,14 @@ def repair_task(manifest_path: Path, task_id: str, output: Path, config: dict, m
         raise FileExistsError("Choose a new repair output directory")
     result = run_refinement(
         payload,
-        PROMPT,
+        (
+            PROMPT.replace("original failure, original success", "failure_a, failure_b").replace(
+                "original_failure, original_success", "failure_a, failure_b"
+            )
+            + f"\nCompare replay against baseline_role={task['baseline_role']}; preserve negative guidance and its conditions."
+        )
+        if manifest.get("mode") == "both-failed"
+        else PROMPT,
         [*evidence_tools(), refinement_tool("submit_repair", "Submit targeted repair decisions.", Repair)],
         environment,
         Repair,

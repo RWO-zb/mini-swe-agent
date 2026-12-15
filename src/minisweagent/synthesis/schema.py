@@ -31,6 +31,17 @@ class Comparison(BaseModel):
     uncertainties: list[str]
 
 
+class BothFailedComparison(BaseModel):
+    id: Text
+    stage: str
+    topic: str
+    failure_a_behavior: str
+    failure_b_behavior: str
+    interpretation: str
+    evidence_refs: list[Evidence]
+    uncertainties: list[str]
+
+
 class Lesson(BaseModel):
     id: Text
     title: Text
@@ -41,10 +52,11 @@ class Lesson(BaseModel):
 
 
 class Report(BaseModel):
-    schema_version: Literal["2.0"]
+    schema_version: Literal["2.0", "2.1"]
+    mode: Literal["contrastive", "both-failed"] = "contrastive"
     pair: Pair
     task_summary: Text
-    comparisons: list[Comparison]
+    comparisons: list[Comparison | BothFailedComparison]
     lessons: list[Lesson]
     limitations: list[str]
 
@@ -56,7 +68,7 @@ class Report(BaseModel):
         missing = used - {item.id for item in self.comparisons}
         if missing:
             raise ValueError(f"Unknown comparison IDs: {sorted(missing)}")
-        return self.model_dump(include={"task_summary", "lessons", "limitations"}, exclude_defaults=True) | {
+        return self.model_dump(include={"mode", "task_summary", "lessons", "limitations"}, exclude_defaults=True) | {
             "comparisons": [item.model_dump(exclude_defaults=True) for item in self.comparisons if item.id in used]
         }
 
