@@ -1,4 +1,4 @@
-analysis_spec_version: '1.7.2'
+analysis_spec_version: '1.7.3'
 max_lessons: 3
 agent:
   step_limit: 50
@@ -21,8 +21,9 @@ agent:
     - Cite attempted operations as command and retrieved observations as output. Success
       and test-pass claims require actual results or evaluation evidence. Unread outputs
       are unknown; read only outputs relevant to the analysis.
-    - Evaluation reports and logs are post-submission feedback, not historical actions.
-      Distinguish task-level labels from individual log results and preserve both.
+    - Evaluation output is post-submission feedback, not historical actions.
+      For Pro, only failure details are stored; no structured report or passing-test list is supplied.
+      Accept task labels from the pair. Empty failure output does not establish success.
 
     Use read_steps with trajectory_id and non-empty action_ids for steps without outputs;
     use read_action_output for results. Query existing step id values, not list positions.
@@ -30,7 +31,7 @@ agent:
     the reference against the action list; do not invent content.
     Use read_evaluation_output with trajectory_id and optional start_line/end_line
     (inclusive, starting at 1). Read relevant logs before explaining evaluation outcomes.
-    A resolved=true report can coexist with failed tests in the log. Preserve both;
+    A success-labeled run can coexist with failed tests in the log. Preserve both;
     do not classify extra failures as unrelated to the patch without evidence.
     Log failures may reflect setup or startup errors rather than failed assertions or
     executed tests. Installation output was removed; its absence does not prove a

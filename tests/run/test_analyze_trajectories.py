@@ -1,9 +1,9 @@
 import json
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from pydantic import ValidationError
 
 from minisweagent.config import builtin_config_dir, get_config_from_spec
 from minisweagent.exceptions import FormatError, Submitted
@@ -121,26 +121,10 @@ def test_evaluation_read_and_citation(data):
     )
 
 
-def test_evaluation_pair_conflict_before_model(data, tmp_path):
-    for label in ("success", "failure"):
-        path = data[0].parent / f"{label}.json"
-        body = json.loads(path.read_text())
-        body["evaluation"] = {"resolved": True}
-        path.write_text(json.dumps(body))
-    with pytest.raises(ValueError, match="Evaluation results disagree"):
-        run_pairs(
-            *data,
-            tmp_path / "results",
-            {},
-            model_class=DeterministicToolcallModel,
-        )
-
-
 def test_evaluation_batch_with_custom_prompt(data, tmp_path, reset_global_stats):
     for label in ("success", "failure"):
         path = data[0].parent / f"{label}.json"
         body = json.loads(path.read_text())
-        body["evaluation"] = {"resolved": label == "success"}
         body["evaluation_output"] = {"line_count": 2}
         path.write_text(json.dumps(body))
     with sqlite3.connect(data[1]) as connection:
@@ -311,12 +295,12 @@ def test_batch(data, tmp_path, step_limit, cost_limit, status, reset_global_stat
     output = tmp_path / "results"
     output.mkdir()
     (output / "first.analysis.json").write_text("stale")
-    run_pairs(
-        *data,
-        output,
-        settings,
-        model_class=DeterministicToolcallModel,
-    )
+    if status == "Submitted":
+        run_pairs(*data, output, settings, model_class=DeterministicToolcallModel)
+    else:
+        with pytest.raises(ValueError, match=status):
+            run_pairs(*data, output, settings, model_class=DeterministicToolcallModel)
+        assert json.loads((output / "summary.json").read_text())["counts"]["failed"] == 2
     for task in ["first", "second"]:
         trajectory = json.loads((output / f"{task}.traj.json").read_text())
         assert trajectory["info"]["exit_status"] == status
@@ -334,7 +318,7 @@ def test_batch(data, tmp_path, step_limit, cost_limit, status, reset_global_stat
                 "label_source": "human",
             }
             assert report["lessons"] == [] and report["schema_version"] == "2.0"
-            assert report["analysis_spec_version"] == "1.7.2"
+            assert report["analysis_spec_version"] == "1.7.3"
         else:
             assert not (output / f"{task}.analysis.json").exists()
 
@@ -399,7 +383,7 @@ def test_lesson_limit(data, max_lessons, count):
 def test_default_config():
     settings = get_config_from_spec(builtin_config_dir / "trajectory_analysis.yaml")
     assert settings["max_lessons"] == 3
-    assert settings["analysis_spec_version"] == "1.7.2"
+    assert settings["analysis_spec_version"] == "1.7.3"
     prompt = settings["agent"]["system_template"]
     assert "## 2. Workflow and decision criteria" in prompt
     assert "Return fewer lessons when fewer qualify" in prompt
@@ -480,8 +464,9 @@ def test_read_steps_validation_and_legacy_environment(tmp_path):
         {"trajectory_id": "success", "action_ids": ["invalid"]},
         {"trajectory_id": "success"},
     ]:
-        with pytest.raises(ValidationError):
-            env.execute({"name": "read_steps", "arguments": arguments})
+        response = env.execute({"name": "read_steps", "arguments": arguments})
+        assert response["returncode"] == 1 and response["exception_info"] == "ValidationError"
+        assert "action_ids must be a non-empty list" in json.loads(response["output"])["error"]
 
 
 @pytest.mark.parametrize(
@@ -536,7 +521,7 @@ def test_reread_output_and_submit(data, tmp_path, reset_global_stats):
         assert trajectory["info"]["exit_status"] == "Submitted"
         report = json.loads((tmp_path / "results" / f"{task}.analysis.json").read_text())
         assert report["task_summary"] == "Checked" and report["schema_version"] == "2.0"
-        assert report["analysis_spec_version"] == "1.7.2"
+        assert report["analysis_spec_version"] == "1.7.3"
 
 
 def test_submission_repair_and_skip(data, tmp_path, reset_global_stats):
@@ -578,7 +563,7 @@ def test_submission_repair_and_skip(data, tmp_path, reset_global_stats):
         settings,
         model_class=DeterministicToolcallModel,
     )
-    original = {path.name: path.read_bytes() for path in output.iterdir()}
+    original = {path.name: path.read_bytes() for path in output.iterdir() if path.name != "summary.json"}
     for task in ["first", "second"]:
         trajectory = json.loads((output / f"{task}.traj.json").read_text())
         assert trajectory["info"]["exit_status"] == "Submitted"
@@ -599,7 +584,8 @@ def test_submission_repair_and_skip(data, tmp_path, reset_global_stats):
         model_class=DeterministicToolcallModel,
         skip_completed=True,
     )
-    assert {path.name: path.read_bytes() for path in output.iterdir()} == original
+    assert {path.name: path.read_bytes() for path in output.iterdir() if path.name != "summary.json"} == original
+    assert json.loads((output / "summary.json").read_text())["counts"]["skipped"] == 2
     report = output / "first.analysis.json"
     contents = json.loads(report.read_text())
     for field, old_version in [("analysis_spec_version", "1.6"), ("schema_version", "1.1")]:
@@ -625,7 +611,6 @@ def test_evaluation_batch_without_cards(data, tmp_path, reset_global_stats, cust
     for label in ["success", "failure"]:
         path = data[0].parent / f"{label}.json"
         body = json.loads(path.read_text())
-        body["evaluation"] = {"resolved": label == "success"}
         body["evaluation_output"] = {"line_count": 1}
         path.write_text(json.dumps(body))
     with sqlite3.connect(data[1]) as connection:
@@ -676,7 +661,8 @@ def test_evaluation_batch_without_cards(data, tmp_path, reset_global_stats, cust
         assert "gold_patch" not in trajectory["messages"][0]["content"]
         initial = json.loads(trajectory["messages"][1]["content"].split("\n", 1)[1])
         assert "task_knowledge" not in initial
-        assert initial["failure"]["evaluation"] == {"resolved": False}
+        assert "evaluation" not in initial["failure"]
+        assert initial["failure"]["evaluation_output"] == {"line_count": 1}
         assert "TypeError" in trajectory["messages"][3]["content"]
         report = json.loads((output / f"{task}.analysis.json").read_text())
         assert "task_knowledge_source" not in report and report["evaluation_included"] is True
@@ -688,3 +674,131 @@ def test_evaluation_batch_without_cards(data, tmp_path, reset_global_stats, cust
         model_class=DeterministicToolcallModel,
         skip_completed=True,
     )
+
+
+def test_both_failed_extraction(data, tmp_path, reset_global_stats):
+    from minisweagent.trajectory_analysis import get_tools
+
+    pairs, db = data
+    pairs.write_text(json.dumps([{"task_id": "first", "failure_a": "success.json", "failure_b": "failure.json"}]))
+    for name in ("success", "failure"):
+        path = pairs.parent / f"{name}.json"
+        path.write_text(json.dumps(json.loads(path.read_text()) | {"evaluation_output": {"line_count": 0}}))
+    comparison = {
+        "id": "C1",
+        "stage": "verification",
+        "topic": "How was contradictory output handled?",
+        "failure_a_behavior": "Ignored the result",
+        "failure_b_behavior": "Repeated the assumption",
+        "interpretation": "Both retained an unsupported assumption",
+        "evidence_refs": [],
+        "uncertainties": [],
+    }
+    submission = {
+        "task_summary": "Avoid ignoring contradictory evidence",
+        "comparisons": [comparison],
+        "lessons": [],
+        "limitations": [],
+    }
+    settings = get_config_from_spec(builtin_config_dir / "trajectory_analysis_both_failed.yaml")
+    settings["model"] |= {
+        "model_name": "deterministic",
+        "outputs": [
+            make_toolcall_output(
+                "Submit", [], [{"name": "submit_analysis", "arguments": submission, "tool_call_id": "submit"}]
+            )
+        ],
+    }
+    output = tmp_path / "negative"
+    run_pairs(pairs, db, output, settings, mode="both-failed", model_class=DeterministicToolcallModel)
+    report = json.loads((output / "first.analysis.json").read_text())
+    assert report["schema_version"] == "2.1" and report["mode"] == "both-failed"
+    assert report["comparisons"] == [comparison]
+    schema = get_tools(mode="both-failed")[-1]["function"]["parameters"]
+    assert "failure_a_behavior" in schema["$defs"]["BothFailedComparison"]["required"]
+    settings["model"]["outputs"] = []
+    run_pairs(
+        pairs, db, output, settings, mode="both-failed", model_class=DeterministicToolcallModel, skip_completed=True
+    )
+
+
+def test_read_steps_corrects_scalar_argument():
+    env = AnalysisEnvironment(
+        Path("unused.sqlite"), trajectories=[{"trajectory_id": "failed", "turns": [{"id": 17, "command": "inspect"}]}]
+    )
+    response = env.execute({"name": "read_steps", "arguments": {"trajectory_id": "failed", "action_ids": 17}})
+    assert response["returncode"] == 1
+    corrected = env.execute({"name": "read_steps", "arguments": {"trajectory_id": "failed", "action_ids": [17]}})
+    assert json.loads(corrected["output"])["results"][0]["step"]["command"] == "inspect"
+
+
+@pytest.mark.parametrize(("workers", "expected_peak"), [(1, 1), (2, 2)])
+def test_task_workers_isolate_runs_and_continue(data, tmp_path, reset_global_stats, workers, expected_peak):
+    from threading import Barrier, Lock
+
+    barrier, lock = Barrier(2), Lock()
+    active = peak = calls = 0
+
+    class ConcurrentModel(DeterministicToolcallModel):
+        def query(self, messages, **kwargs):
+            nonlocal active, peak, calls
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                calls += 1
+                ordinal = calls
+            try:
+                if workers == 2 and ordinal <= 2:
+                    barrier.wait(timeout=5)
+                return super().query(messages, **kwargs)
+            finally:
+                with lock:
+                    active -= 1
+
+    entries = json.loads(data[0].read_text())
+    entries += [entries[0] | {"task_id": "third"}, entries[0] | {"task_id": "broken", "success": "missing.json"}]
+    data[0].write_text(json.dumps(entries))
+    settings = get_config_from_spec(builtin_config_dir / "trajectory_analysis.yaml")
+    settings["model"] |= {
+        "model_name": "deterministic",
+        "outputs": [
+            make_toolcall_output(
+                "Submit",
+                [],
+                [
+                    {
+                        "name": "submit_analysis",
+                        "tool_call_id": "submit",
+                        "arguments": {"task_summary": "Checked", "comparisons": [], "lessons": [], "limitations": []},
+                    }
+                ],
+            )
+        ],
+    }
+    output = tmp_path / "parallel"
+    with pytest.raises(ValueError, match="broken.*FileNotFoundError"):
+        run_pairs(*data, output, settings, model_class=ConcurrentModel, workers=workers)
+    assert peak == expected_peak
+    summary = json.loads((output / "summary.json").read_text())
+    assert summary["counts"] == {"completed": 3, "skipped": 0, "failed": 1}
+    assert [item["task_id"] for item in summary["tasks"]] == [entry["task_id"] for entry in entries]
+    before = {}
+    for task in ("first", "second", "third"):
+        path = output / f"{task}.analysis.json"
+        assert json.loads(path.read_text())["pair"]["task_id"] == task
+        assert json.loads((output / f"{task}.traj.json").read_text())["info"]["model_stats"]["api_calls"] == 1
+        before[task] = path.read_bytes()
+    with pytest.raises(ValueError, match="broken"):
+        run_pairs(*data, output, settings, model_class=ConcurrentModel, workers=workers, skip_completed=True)
+    assert calls == 3
+    assert json.loads((output / "summary.json").read_text())["counts"] == {"completed": 0, "skipped": 3, "failed": 1}
+    assert all((output / f"{task}.analysis.json").read_bytes() == body for task, body in before.items())
+
+
+def test_duplicate_pairs_rejected_before_start(data, tmp_path):
+    entries = json.loads(data[0].read_text())
+    data[0].write_text(json.dumps([entries[0], entries[0]]))
+    output = tmp_path / "duplicate"
+    with pytest.raises(ValueError, match="Duplicate task ID"):
+        run_pairs(*data, output, {}, workers=2)
+    assert not output.exists()

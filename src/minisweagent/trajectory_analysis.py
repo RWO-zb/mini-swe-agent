@@ -30,6 +30,17 @@ class Comparison(BaseModel):
     uncertainties: list[str]
 
 
+class BothFailedComparison(BaseModel):
+    id: str
+    stage: str
+    topic: str
+    failure_a_behavior: str
+    failure_b_behavior: str
+    interpretation: str
+    evidence_refs: list[EvidenceRef]
+    uncertainties: list[str]
+
+
 class Lesson(BaseModel):
     id: str
     title: str
@@ -51,6 +62,14 @@ class Analysis(BaseModel):
     limitations: list[str]
 
 
+class BothFailedAnalysis(Analysis):
+    comparisons: list[BothFailedComparison]
+
+
+def analysis_schema(mode: str):
+    return BothFailedAnalysis if mode == "both-failed" else Analysis
+
+
 class ReadSteps(BaseModel):
     trajectory_id: str
     action_ids: list[int] = Field(min_length=1)
@@ -67,7 +86,7 @@ class ReadEvaluationOutput(BaseModel):
     end_line: int | None = Field(default=None, ge=1)
 
 
-def get_tools(max_lessons: int = 3) -> list[dict]:
+def get_tools(max_lessons: int = 3, mode: str = "contrastive") -> list[dict]:
     tools = [
         {
             "type": "function",
@@ -78,10 +97,14 @@ def get_tools(max_lessons: int = 3) -> list[dict]:
             ("read_action_output", "Read the complete stored output of one historical action.", ReadActionOutput),
             (
                 "read_evaluation_output",
-                "Read compact post-submission test output, optionally by line range.",
+                "Read stored post-submission test output (Pro: failure details only), optionally by line range.",
                 ReadEvaluationOutput,
             ),
-            ("submit_analysis", "Submit the final structured analysis and finish. Call this tool alone.", Analysis),
+            (
+                "submit_analysis",
+                "Submit the final structured analysis and finish. Call this tool alone.",
+                analysis_schema(mode),
+            ),
         ]
     ]
     for tool in tools:
@@ -92,6 +115,7 @@ def get_tools(max_lessons: int = 3) -> list[dict]:
 
 class AnalysisModelConfig(LitellmModelConfig):
     max_lessons: int = 3
+    analysis_mode: Literal["contrastive", "both-failed"] = "contrastive"
 
 
 class AnalysisModel(LitellmModel):
@@ -102,7 +126,7 @@ class AnalysisModel(LitellmModel):
         return litellm.completion(
             model=self.config.model_name,
             messages=messages,
-            tools=get_tools(self.config.max_lessons),
+            tools=get_tools(self.config.max_lessons, self.config.analysis_mode),
             **(self.config.model_kwargs | kwargs),
         )
 
@@ -133,9 +157,11 @@ class AnalysisEnvironment:
         max_lessons: int = 3,
         *,
         trajectories: list[dict] | None = None,
+        mode: str = "contrastive",
     ):
         self.db = db.resolve()
         self.max_lessons = max_lessons
+        self.analysis_type = analysis_schema(mode)
         self.steps: dict[str, dict[int, dict]] = {}
         for trajectory in trajectories or []:
             trajectory_id = trajectory["trajectory_id"]
@@ -183,7 +209,19 @@ class AnalysisEnvironment:
                 "exception_info": "",
             }
         if action["name"] == "read_steps":
-            args = ReadSteps.model_validate(action["arguments"])
+            try:
+                args = ReadSteps.model_validate(action["arguments"])
+            except ValidationError as error:
+                return {
+                    "output": json.dumps(
+                        {
+                            "error": "Invalid read_steps arguments. action_ids must be a non-empty list, e.g. [17]. Correct the arguments and retry.",
+                            "details": error.errors(include_input=False, include_url=False),
+                        }
+                    ),
+                    "returncode": 1,
+                    "exception_info": "ValidationError",
+                }
             steps = self.steps.get(args.trajectory_id, {})
             return {
                 "output": json.dumps(
@@ -204,7 +242,7 @@ class AnalysisEnvironment:
             }
         if action["name"] == "submit_analysis":
             try:
-                analysis = Analysis.model_validate(action["arguments"])
+                analysis = self.analysis_type.model_validate(action["arguments"])
             except ValidationError as error:
                 return {
                     "output": json.dumps(
