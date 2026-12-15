@@ -75,7 +75,8 @@ def run_refinement(
 ) -> Result:
     system = prompt + "\nWrite in " + config["language"] + "."
     task = json.dumps(payload, ensure_ascii=False)
-    if len(task) + len(system) + len(json.dumps(tools)) > config["max_input_chars"]:
+    limit = config.get("max_input_chars")
+    if limit is not None and len(task) + len(system) + len(json.dumps(tools)) > limit:
         raise ValueError("Refinement input exceeds max_input_chars")
     agent = DefaultAgent(
         model_class(tools=tools, **config["model"]),

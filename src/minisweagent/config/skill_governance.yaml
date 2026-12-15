@@ -5,4 +5,6 @@ review_model: {}
 language: English
 step_limit: 16
 cost_limit: 3.0
-max_input_chars: 120000
+max_input_chars: null
+behavior_library: null
+top_k: 10

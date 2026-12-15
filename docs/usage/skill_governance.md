@@ -11,15 +11,15 @@ uv sync --locked --extra dev
 
 ## 从 Agent 2 接收有效技能
 
-输入是 Agent 2 的筛选目录，内含 `batch.json` 和 `<task_id>/selection.json`。兼容现有历史结果。程序检查批次齐备、任务身份、来源 ID 唯一、必需字段和保留项证据非空。每个 keep 条目恰好进入一个合并组，drop 不进入泛化。来源正文、筛选理由、证据引用及原 Skill 哈希记录在泛化产物中。
+输入是 Agent 2 的筛选目录，内含 `batch.json` 和 `<task_id>/selection.json`。兼容现有历史结果。程序检查批次齐备、任务身份、来源 ID 唯一、必需字段和保留项证据非空。每个 keep 条目恰好进入一个合并组，uncertain 和 drop 不进入泛化。仅顶层 keep 来源参与分组和覆盖检查。supporting_entries 补充所属经验的执行方法、验证和适用条件，保留有价值的内容，不为辅助项单独建组或生成 Skill。来源正文、筛选理由、证据引用及原 Skill 哈希记录在泛化产物中。
 
 ```bash
 uv run --locked python -m minisweagent.run.govern_skills generalize \
-  --selection-dir ../results/skill-synthesis/refined/v1/selection \
-  --output-dir ../results/skill-governance/candidates/v1
+  --selection-dir ../results/deepseek-v4.1-flash-1017/skill-synthesis/refined/v1/selection \
+  --output-dir ../results/deepseek-v4.1-flash-1017/skill-governance/candidates/v1
 ```
 
-三份英文提示词位于 `src/minisweagent/governance/generalization.py`，版本均为 `1.0`。完整中文阅读版：
+三份英文提示词位于 `src/minisweagent/governance/generalization.py`，合并计划为 `1.1`，泛化和独立审核为 `1.2`。完整中文阅读版：
 
 - [合并计划](skill_merge_plan_prompt.zh.md)：明确等价、包含、独立关系及整组兼容条件。
 - [泛化生成](skill_generalization_prompt.zh.md)：逐组保留机制、行动与边界，去除案例及补丁依赖。
@@ -36,7 +36,23 @@ uv run --locked python -m minisweagent.run.govern_skills generalize \
 - 模型轨迹：`plan-trajectory.json`、`trajectory.json`、`review-trajectory-1.json`；退回时还有 fallback 和第二次审核轨迹。
 - 全批零保留：只写 `status=empty`，不输出 SKILL.md，不进行模型调用或回放验证。
 
-泛化不自动执行回放，也不自动进入下一轮修改。历史 `results/skill-synthesis/refined/v1/` 等旧产物保持原样；新泛化产物写入第三阶段目录。每次使用新的版本目录，不覆盖已有版本。
+泛化不自动执行回放，也不自动进入下一轮修改。历史 `results/deepseek-v4.1-flash-1017/skill-synthesis/refined/v1/` 等旧产物保持原样；新泛化产物写入第三阶段目录。每次使用新的版本目录，不覆盖已有版本。
+
+## 使用双成功行为库辅助泛化
+
+默认 `behavior_library: null` 关闭检索。Pro100 配置启用修订版 453 条行为，路径相对运行目录。`--selection-dir` 可重复指定，所有输入共同规划。请在本仓库根目录执行。
+
+```bash
+uv run --locked python -m minisweagent.run.govern_skills generalize \
+  --selection-dir ../results/deepseek-v4.1-flash-1017/skill-synthesis/pro100-jsweb/both-failed31/v4/selection \
+  --selection-dir ../results/deepseek-v4.1-flash-1017/skill-synthesis/pro100-jsweb/differ7/v4/selection \
+  --config src/minisweagent/config/skill_governance_pro100.yaml \
+  --output-dir ../results/deepseek-v4.1-flash-1017/skill-governance/pro100-jsweb/v4
+```
+
+按组用主项和辅助项的 Trigger、Action 查询 context、mechanism、strategy。BM25 跳过本组来源任务和零分项，按得分优先取不同任务，不足 `top_k`（默认 10）再补同题结果。回退拆组后重新检索。生成时可提交空匹配，独立审核复核匹配依据。未新增模型阶段。
+
+`generalization.json` 的 `retrieved_behaviors` 按 `source_ids` 记录候选、匹配与去重后的支持题数。候选编号按库文件行序生成，原条目用 task_id、agent、original_behavior_id 定位。只有 support 进入 support_task_count，boundary 仅解释条件。计数不能代表全库发生率。候选及分析信息不进入回放正文。
 
 ## 整组投放与外部回放清单
 
@@ -66,10 +82,10 @@ uv run --locked python -m minisweagent.run.govern_skills generalize \
 
 ```bash
 uv run --locked python -m minisweagent.run.govern_skills validate \
-  --candidate-dir ../results/skill-governance/candidates/v1 \
-  --manifest ../data/replays/generalized-v1/manifest.json \
+  --candidate-dir ../results/deepseek-v4.1-flash-1017/skill-governance/candidates/v1 \
+  --manifest ../data/example/replay/v1/r1/processed/with-test-results/manifest.json \
   --threshold 1.0 \
-  --output-dir ../results/skill-governance/validation/v1
+  --output-dir ../results/deepseek-v4.1-flash-1017/skill-governance/validation/v1
 ```
 
 `--threshold` 必填，范围为 0～1，上面的 1.0 仅为示例。阈值应在评测前确定。程序按固定题集计算通过率，模型无法改变分子、分母或阈值。
@@ -94,8 +110,31 @@ uv run --locked python -m minisweagent.run.govern_skills validate \
 
 两个子命令均支持 `--model`、`--config`。默认配置为 `src/minisweagent/config/skill_governance.yaml`，模型为 deepseek/deepseek-flash，每次运行默认 16 步、费用上限 3.0。泛化的各阶段及各题验证分别消耗预算，实际总成本随组数、退回和任务数增加。`review_model` 可覆盖独立文本审核与回放判定的模型配置，凭据使用本阶段环境变量或框架配置，不写入 YAML。
 
+默认不限制输入字符数，`max_input_chars: null`或省略该项均表示不检查字符上限。需要限制特定实验时，可在独立配置中显式设置整数。模型上下文错误保留接口原始异常，不自动截断输入。此项不改变步数、费用上限或已有结果目录的覆盖规则；`generalize`仍需新输出目录，不支持从审核断点续跑。
+
 ```bash
 uv run --locked --extra dev pytest tests/run/test_govern_skills.py
 ```
 
 本地确定性测试验证程序流程与约束；真实模型的泛化质量、轨迹判定质量和实际回放效果需要真实实验验证。
+
+## 对比轨迹优化模式
+
+`refine` 独立于基础泛化和知识库增强泛化。输入为同一 Agent 的两组 actions 格式预处理轨迹，以同名 JSON 文件交集配对；after 目录必须附带本次运行对应的完整 `SKILL.md` 快照。轨迹需包含 initial_input、turns、submission，不读取 evaluation 等附加字段或外部评分。动作输出中的本地测试反馈保留。全文评测信息不应混入初始输入或动作正文。
+
+从本仓库目录运行：
+
+```bash
+uv run --locked python -m minisweagent.run.govern_skills refine \
+  --before-dir ../data/<批次>/original/processed/actions/codex \
+  --after-dir ../data/<批次>/replay/<Skill版本>/<轮次>/processed/actions/codex \
+  --output-dir ../results/deepseek-v4.1-flash-1017/skill-governance/<批次>/refinement/r1
+```
+
+模型先逐题对比，两侧动作输出按需读取。程序按 Skill 汇总证据，仅对有修改建议的条目调用改写，再独立审核整份候选。审核可读取原动作输出，拒绝的条目恢复原文。无证据条目保留，数量和顺序不变。原 Skill 不覆盖。
+
+提示词位于 governance/refinement/prompts.py，版本 1.0，沿用任务与材料、工作流与判断标准、约束与 bad cases、结构化提交四段框架。没有官方评测时只判断可观察行为，不宣称任务成功或因果收益。
+
+输出 comparisons/、revisions/、trajectories/、review.json、refinement.json 和 SKILL.md。输出目录须为新目录；中断保留已有材料，第一版不提供续跑。支持现有 --config、--model 和独立 review_model。知识库配置不参与此模式。逐题分析、逐条改写和审核分别使用现有模型预算。
+
+成对长轨迹建议传入 `--config src/minisweagent/config/skill_refinement.yaml`，将每个分析环节的步数上限设为 64。默认泛化配置为 16 步，可能在按需读取动作输出时提前耗尽。费用预算沿用原配置。失败目录保留，重新运行指定新目录。

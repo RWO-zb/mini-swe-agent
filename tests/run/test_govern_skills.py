@@ -7,6 +7,7 @@ import pytest
 
 from minisweagent.governance.files import read_json
 from minisweagent.governance.generalization import GeneralizationEnvironment, MergePlan, generalize_batch
+from minisweagent.governance.retrieval import BehaviorIndex
 from minisweagent.models.test_models import DeterministicToolcallModel, make_toolcall_output
 
 CONFIG = {
@@ -122,6 +123,30 @@ def test_rejected_merge_splits_sources(selected, tmp_path):
     assert "**Boundaries:** Retain source conditions" in (output / "SKILL.md").read_text()
 
 
+@pytest.mark.parametrize("limit", [None, "omitted", 120_000])
+def test_generalization_optional_input_limit(selected, tmp_path, limit):
+    source = selected / "alpha/selection.json"
+    value = read_json(source)
+    value["skills"][0]["text"] = "Inspect state and verify behavior. " * 5_000
+    write(source, value)
+    config = CONFIG | {"max_input_chars": limit}
+    if limit == "omitted":
+        del config["max_input_chars"]
+    sources = ["alpha/v1/L1", "beta/v1/L1"]
+    skill = {"title": "Inspect", "trigger": "State change", "action": "Read state", "source_ids": sources}
+    output = tmp_path / "large-generalization"
+    model = generalization_model(sources, skill)
+    if limit == 120_000:
+        with pytest.raises(ValueError, match="exceeds max_input_chars"):
+            generalize_batch(selected, output, config, model)
+        assert not (output / "plan-trajectory.json").exists()
+        assert not (output / "SKILL.md").exists()
+    else:
+        generalize_batch(selected, output, config, model)
+        assert read_json(output / "generalization.json")["status"] == "text_approved"
+        assert (output / "SKILL.md").is_file()
+
+
 def test_plan_rejects_duplicate_sources():
     environment = GeneralizationEnvironment({"a", "b"}, MergePlan)
     with pytest.raises(ValueError, match="exactly once"):
@@ -150,6 +175,33 @@ def test_second_review_rejection_does_not_publish(selected, tmp_path):
     assert not (output / "SKILL.md").exists()
 
 
+def test_support_stays_with_its_task_and_out_of_groups(selected, tmp_path):
+    path = selected / "alpha/selection.json"
+    data = read_json(path)
+    core = data["skills"][0]
+    core["contribution"] = "repair"
+    support = core | {
+        "source_id": "alpha/v1/L2",
+        "lesson_id": "L2",
+        "decision": "support",
+        "supports": "L1",
+        "contribution": "verification",
+        "text": "Read through the consumer",
+    }
+    uncertain = core | {"source_id": "alpha/v1/L3", "lesson_id": "L3", "decision": "uncertain"}
+    data["skills"] = [support, uncertain, core]
+    write(path, data)
+    sources = ["alpha/v1/L1", "beta/v1/L1"]
+    skill = {"title": "Inspect", "trigger": "State change", "action": "Read state", "source_ids": sources}
+    output = tmp_path / "generalized"
+    generalize_batch(selected, output, CONFIG, generalization_model(sources, skill))
+    record = read_json(output / "generalization.json")
+    assert set(record["sources"]) == set(sources)
+    assert record["sources"][sources[0]]["supporting_entries"] == [support]
+    assert record["sources"][sources[1]]["supporting_entries"] == []
+    assert record["skills"][0]["source_ids"] == sources
+
+
 def test_generalization_complete_and_empty(selected, tmp_path):
     sources = ["alpha/v1/L1", "beta/v1/L1"]
     skill = {"title": "Inspect", "trigger": "State change", "action": "Read state", "source_ids": sources}
@@ -157,7 +209,7 @@ def test_generalization_complete_and_empty(selected, tmp_path):
     generalize_batch(selected, output, CONFIG, generalization_model(sources, skill))
     record = read_json(output / "generalization.json")
     assert record["status"] == "text_approved" and set(record["sources"]) == set(sources)
-    assert record["prompt_versions"] == {"plan": "1.0", "generalization": "1.0", "review": "1.0"}
+    assert record["prompt_versions"] == {"plan": "1.1", "generalization": "1.2", "review": "1.2"}
     assert (output / "SKILL.md").is_file()
     assert all(
         not Path(source["skill_dir"]).is_absolute() and (output / source["skill_dir"]).is_dir()
@@ -388,3 +440,70 @@ def test_governance_cli_requires_threshold():
     result = CliRunner().invoke(app, ["validate"])
     assert result.exit_code != 0
     assert "threshold" in CliRunner().invoke(app, ["validate", "--help"]).output
+
+
+def behavior_library(tmp_path: Path) -> Path:
+    path = tmp_path / "library.jsonl"
+    rows = [
+        dict(task_id=task, agent=agent, behavior_id="B1", context=context, mechanism="marker", strategy="recompute")
+        for task, agent, context in [
+            ("other", "mini", "state invalidation"),
+            ("other", "codex", "state invalidation"),
+            ("another", "mini", "state"),
+            ("alpha", "mini", "state invalidation"),
+        ]
+    ]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    return path
+
+
+def test_group_retrieval(tmp_path):
+    path = behavior_library(tmp_path)
+    index = BehaviorIndex(path, top_k=2)
+    source = {"task_id": "alpha", "text": "## marker\n- **Trigger:** unrelated\n- **Action:** unknown"}
+    assert index.search([source]) == []
+    source["supporting_entries"] = [{"text": "state invalidation"}]
+    assert [b["task_id"] for b in index.search([source])] == ["other", "another"]
+    assert [b["behavior_id"] for b in BehaviorIndex(path).search([source])] == ["C0001", "C0003", "C0002"]
+
+
+def test_match_provenance_and_retry(selected, tmp_path):
+    other = tmp_path / "other"
+    write(selected / "batch.json", {"task_ids": ["alpha"]})
+    write(other / "batch.json", {"task_ids": ["beta"]})
+    (selected / "beta").rename(other / "beta")
+    ids = ["alpha/v1/L1", "beta/v1/L1"]
+    matches = [
+        {"behavior_id": "C0001", "relation": "support", "reason": "Shared constraint"},
+        {"behavior_id": "C0002", "relation": "support", "reason": "Same decision"},
+        {"behavior_id": "C0003", "relation": "boundary", "reason": "Different timing"},
+    ]
+    skill = dict(
+        title="Inspect", trigger="State changed", action="Read state", source_ids=ids, behavior_matches=matches
+    )
+    config = CONFIG | {"behavior_library": str(behavior_library(tmp_path)), "top_k": 4}
+    output = tmp_path / "retrieved"
+    generalize_batch([selected, other], output, config, generalization_model(ids, skill, reject=True))
+    record = read_json(output / "generalization.json")
+    assert record["status"] == "text_approved"
+    first, second = record["retrieved_behaviors"]
+    assert first["source_ids"] == [ids[0]] and second["source_ids"] == [ids[1]]
+    assert first["support_task_count"] == second["support_task_count"] == 1
+    assert first["behavior_matches"] == matches
+    assert {c["task_id"] for c in first["candidates"]} == {"other", "another"}
+    assert {c["task_id"] for c in second["candidates"]} == {"other", "another", "alpha"}
+    assert "behavior_matches" not in record["skills"][0]
+    assert "C0001" not in (output / "SKILL.md").read_text()
+    assert "C0001" not in (output / "plan-trajectory.json").read_text()
+    for name in ["trajectory", "review-trajectory-1", "fallback-trajectory", "review-trajectory-2"]:
+        assert "C0001" in read_json(output / f"{name}.json")["messages"][1]["content"]
+
+
+def test_wrong_group_and_duplicate_matches():
+    group = {"source_ids": ["one"], "candidates": [{"behavior_id": "C0001"}]}
+    env = GeneralizationEnvironment({"one"}, retrieved=[group])
+    skill = dict(title="Inspect", trigger="State changed", action="Read state", source_ids=["one"])
+    match = {"behavior_id": "C0001", "relation": "support", "reason": "Same cause"}
+    for matches in [[match, match], [match | {"behavior_id": "C0002"}]]:
+        with pytest.raises(ValueError, match="candidate ID"):
+            env.handle("submit_generalization", {"skills": [skill | {"behavior_matches": matches}], "omitted": []})

@@ -1,0 +1,5 @@
+# Paired trajectories require more output reads than skill text generation.
+step_limit: 64
+model:
+  model_kwargs:
+    parallel_tool_calls: false

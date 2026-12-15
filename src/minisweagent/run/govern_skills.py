@@ -26,7 +26,7 @@ def settings(config: Path | None, model: str | None) -> dict:
 
 @app.command()
 def generalize(
-    selection_dir: Path = typer.Option(..., exists=True, file_okay=False),
+    selection_dir: list[Path] = typer.Option(..., exists=True, file_okay=False),
     output_dir: Path = typer.Option(...),
     config: Path | None = typer.Option(None, exists=True, dir_okay=False),
     model: str | None = typer.Option(None),
@@ -45,6 +45,21 @@ def validate(
     model: str | None = typer.Option(None),
 ) -> None:
     validate_batch(candidate_dir, manifest, output_dir, threshold, settings(config, model))
+    typer.echo(str(output_dir.resolve()))
+
+
+@app.command()
+def refine(
+    before_dir: Path = typer.Option(..., exists=True, file_okay=False),
+    after_dir: Path = typer.Option(..., exists=True, file_okay=False),
+    output_dir: Path = typer.Option(...),
+    config: Path | None = typer.Option(None, exists=True, dir_okay=False),
+    model: str | None = typer.Option(None),
+) -> None:
+    """Refine existing skills from paired processed trajectories."""
+    from minisweagent.governance.refinement.pipeline import refine_batch
+
+    refine_batch(before_dir, after_dir, output_dir, settings(config, model))
     typer.echo(str(output_dir.resolve()))
 
 
